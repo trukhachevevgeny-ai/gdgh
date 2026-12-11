@@ -1,0 +1,62 @@
+#!/bin/sh
+# Системное меню Tickwork для Ctrl+Alt+Delete.
+set -u
+
+if ! command -v yad >/dev/null 2>&1; then
+    command -v x-terminal-emulator >/dev/null 2>&1 && x-terminal-emulator -e top
+    exit 0
+fi
+
+choice=$(
+    yad --list \
+        --title="Системное меню" \
+        --width=390 --height=340 \
+        --center --undecorated=false \
+        --radiolist \
+        --column="" --column="Действие" \
+        TRUE "Диспетчер задач" \
+        FALSE "Заблокировать экран" \
+        FALSE "Выйти из системы" \
+        FALSE "Перезагрузить компьютер" \
+        FALSE "Выключить компьютер" \
+        --print-column=2 \
+        --button="Выполнить:0" \
+        --button="Отмена:1" \
+        --timeout=0 2>/dev/null
+) || exit 0
+
+case "$choice" in
+    "Диспетчер задач")
+        if command -v xfce4-taskmanager >/dev/null 2>&1; then
+            xfce4-taskmanager >/dev/null 2>&1 &
+        else
+            yad --error --title="Диспетчер задач" \
+                --text="Диспетчер задач не установлен. Установите пакет xfce4-taskmanager." \
+                --button="OK:0"
+        fi
+        ;;
+    "Заблокировать экран")
+        if command -v light-locker-command >/dev/null 2>&1; then
+            light-locker-command --lock
+        elif command -v dm-tool >/dev/null 2>&1; then
+            dm-tool lock
+        else
+            yad --error --text="Команда блокировки экрана недоступна."
+        fi
+        ;;
+    "Выйти из системы")
+        if [ -n "${XDG_SESSION_ID:-}" ] && command -v loginctl >/dev/null 2>&1; then
+            loginctl terminate-session "$XDG_SESSION_ID"
+        elif command -v loginctl >/dev/null 2>&1; then
+            loginctl terminate-user "$USER"
+        else
+            yad --error --text="Не удалось определить команду выхода из сеанса."
+        fi
+        ;;
+    "Перезагрузить компьютер")
+        systemctl reboot
+        ;;
+    "Выключить компьютер")
+        systemctl poweroff
+        ;;
+esac

@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Локальный пиксельный поиск приложений Tickwork OS. Интернет не используется."""
+import configparser
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tkinter as tk
+from tkinter import font as tkfont
+
+BG = "#18263b"
+PANEL = "#24364f"
+PANEL_HI = "#304966"
+EDGE = "#6fc7d2"
+GOLD = "#f4d06f"
+TEXT = "#f4f4e8"
+MUTED = "#a9bed0"
+FONT = "DejaVu Sans Mono"
+
+RU_TO_LAT = {
+    "а":"a","б":"b","в":"v","г":"g","д":"d","е":"e","ё":"yo","ж":"zh",
+    "з":"z","и":"i","й":"y","к":"k","л":"l","м":"m","н":"n","о":"o",
+    "п":"p","р":"r","с":"s","т":"t","у":"u","ф":"f","х":"kh","ц":"ts",
+    "ч":"ch","ш":"sh","щ":"shch","ъ":"","ы":"y","ь":"","э":"e","ю":"yu","я":"ya"
+}
+LAT_TO_RU = {
+    "shch":"щ","sch":"щ","yo":"ё","zh":"ж","kh":"х","ts":"ц","ch":"ч",
+    "sh":"ш","yu":"ю","ya":"я"
+}
+for _latin, _cyr in [("a","а"),("b","б"),("v","в"),("g","г"),("d","д"),
+                     ("e","е"),("z","з"),("i","и"),("y","ы"),("k","к"),
+                     ("l","л"),("m","м"),("n","н"),("o","о"),("p","п"),
+                     ("r","р"),("s","с"),("t","т"),("u","у"),("f","ф"),
+                     ("h","х"),("c","ц")]:
+    LAT_TO_RU.setdefault(_latin, _cyr)
+
+EN_KEYS = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
+RU_KEYS = "йцукенгшщзхъфывапролджэячсмитьбю"
+EN_TO_RU = str.maketrans(EN_KEYS, RU_KEYS)
+RU_TO_EN = str.maketrans(RU_KEYS, EN_KEYS)
+
+def translit_to_latin(value):
+    out = []
+    for ch in value.lower():
+        out.append(RU_TO_LAT.get(ch, ch))
+    return "".join(out)
+
+def translit_to_latin_alt(value):
+    # Распространённый вариант транслита: й -> i, ы -> y.
+    alt = dict(RU_TO_LAT)
+    alt["й"] = "i"
+    return "".join(alt.get(ch, ch) for ch in value.lower())
+
+def translit_to_cyrillic(value):
+    s = value.lower()
+    # Long combinations first to avoid partial substitutions.
+    for latin in sorted(LAT_TO_RU, key=len, reverse=True):
+        s = s.replace(latin, LAT_TO_RU[latin])
+    return s
+
+def norm(value):
+    return re.sub(r"[\W_]+", " ", value.casefold(), flags=re.UNICODE).strip()
+
+def variants(value):
+    value = norm(value)
+    return {
+        value,
+        norm(translit_to_latin(value)),
+        norm(translit_to_latin_alt(value)),
+        norm(translit_to_cyrillic(value)),
+        norm(value.translate(EN_TO_RU)),
+        norm(value.translate(RU_TO_EN)),
+    }
+
+def desktop_entries():
+    roots = [
+        os.path.expanduser("~/.local/share/applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    found = {}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for base, _, files in os.walk(root):
+            for filename in files:
+                if not filename.endswith(".desktop"):
+                    continue
+                path = os.path.join(base, filename)
+                try:
+                    cp = configparser.ConfigParser(interpolation=None, strict=False)
+                    cp.optionxform = str
+                    cp.read(path, encoding="utf-8")
+                    if not cp.has_section("Desktop Entry"):
+                        continue
+                    sec = cp["Desktop Entry"]
+                    if sec.get("Type", "Application") != "Application":
+                        continue
+                    if sec.get("NoDisplay", "false").lower() == "true":
+                        continue
+                    if sec.get("Hidden", "false").lower() == "true":
+                        continue
+                    if sec.get("Terminal", "false").lower() == "true":
+                        continue
+                    name = (sec.get("Name[ru_RU]") or sec.get("Name[ru]") or
+                            sec.get("Name") or filename[:-8])
+                    exec_line = sec.get("Exec", "").strip()
+                    if not exec_line:
+                        continue
+                    # Desktop-entry field codes are arguments supplied by file managers.
+                    exec_line = re.sub(r"%(?:[fFuUdDnNickvm])", "", exec_line).strip()
+                    command = shlex.split(exec_line)
+                    if not command:
+                        continue
+                    if command[0].startswith("/") and not os.path.exists(command[0]):
+                        continue
+                    if not command[0].startswith("/") and shutil.which(command[0]) is None:
+                        continue
+                    try_exec = sec.get("TryExec", "").strip()
+                    if try_exec and not (os.path.exists(try_exec) if "/" in try_exec else shutil.which(try_exec)):
+                        continue
+                    key = sec.get("StartupWMClass", "") + "|" + name.casefold()
+                    found[key] = {
+                        "name": name,
+                        "generic": sec.get("GenericName", ""),
+                        "comment": sec.get("Comment", ""),
+                        "keywords": sec.get("Keywords", "").replace(";", " "),
+                        "command": command,
+                        "path": path,
+                    }
+                except Exception:
+                    continue
+    return sorted(found.values(), key=lambda item: item["name"].casefold())
+
+class PixelSearch:
+    def __init__(self):
+        self.apps = desktop_entries()
+        self.root = tk.Tk()
+        self.root.title("Tickwork — Поиск программ")
+        self.root.configure(bg=BG)
+        self.root.resizable(False, False)
+        self.root.attributes("-topmost", True)
+        self.root.geometry("570x470")
+        self.root.bind("<Escape>", lambda _e: self.root.destroy())
+        self.root.bind("<Control-a>", self.select_all)
+        self.root.bind("<Up>", self.move_selection)
+        self.root.bind("<Down>", self.move_selection)
+        self.root.bind("<Return>", self.launch_selected)
+        self.selected = 0
+        self.results = []
+        self.canvas = tk.Canvas(self.root, width=570, height=470, bg=BG,
+                                highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.draw_frame()
+        self.entry = tk.Entry(self.root, bg="#101b2c", fg=TEXT,
+                              insertbackground=GOLD, relief="flat",
+                              bd=0, font=(FONT, 13), highlightthickness=0)
+        self.canvas.create_window(62, 92, window=self.entry, width=470, height=34, anchor="nw")
+        self.entry.bind("<KeyRelease>", self.on_type)
+        self.entry.bind("<Button-1>", lambda _e: self.entry.focus_set())
+        self.draw_results()
+        self.entry.focus_force()
+        self.root.after(80, self.entry.focus_force)
+
+    def draw_frame(self):
+        c = self.canvas
+        # Pixel-art double frame and decorative corner blocks.
+        c.create_rectangle(8, 8, 562, 462, outline=EDGE, width=3)
+        c.create_rectangle(14, 14, 556, 456, outline="#405773", width=2)
+        c.create_rectangle(22, 24, 42, 44, fill=GOLD, outline=GOLD)
+        c.create_rectangle(26, 28, 38, 40, fill=BG, outline=BG)
+        c.create_text(54, 34, text="TICKWORK // ПОИСК ПРОГРАММ",
+                      fill=TEXT, anchor="w", font=(FONT, 12, "bold"))
+        
+        # --- СТРОКИ С НАДПИСЬЮ 8-BIT УДАЛЕНЫ ---
+        # c.create_text(540, 34, text="8-BIT", fill=GOLD, anchor="e",
+        #               font=(FONT, 9, "bold"))
+        
+        c.create_line(22, 58, 548, 58, fill="#405773", width=2)
+        c.create_rectangle(22, 76, 548, 134, fill=PANEL, outline=EDGE, width=2)
+        c.create_text(42, 92, text=">", fill=GOLD, anchor="nw", font=(FONT, 16, "bold"))
+        c.create_text(28, 153, text="НАЙДЕННЫЕ ПРОГРАММЫ",
+                      fill=EDGE, anchor="w", font=(FONT, 9, "bold"))
+        c.create_line(22, 170, 548, 170, fill="#405773", width=2)
+        c.create_text(28, 436, text="↑ ↓ ВЫБОР     ENTER ЗАПУСК     ESC ЗАКРЫТЬ",
+                      fill=MUTED, anchor="w", font=(FONT, 8))
+
+    def select_all(self, _event=None):
+        self.entry.select_range(0, "end")
+        return "break"
+
+    def score(self, app, query):
+        qvars = variants(query)
+        fields = [app["name"], app["generic"], app["comment"], app["keywords"]]
+        best = 0
+        for field in fields:
+            fvars = variants(field)
+            for q in qvars:
+                if not q:
+                    continue
+                for f in fvars:
+                    if f == q:
+                        best = max(best, 100)
+                    elif f.startswith(q):
+                        best = max(best, 80)
+                    elif q in f:
+                        best = max(best, 60)
+                    else:
+                        # Prefix matching per word helps queries like "calc".
+                        if any(word.startswith(q) for word in f.split()):
+                            best = max(best, 45)
+        return best
+
+    def on_type(self, _event=None):
+        query = self.entry.get().strip()
+        if not query:
+            self.results = self.apps[:8]
+        else:
+            ranked = [(self.score(app, query), app) for app in self.apps]
+            ranked = [(score, app) for score, app in ranked if score]
+            ranked.sort(key=lambda pair: (-pair[0], pair[1]["name"].casefold()))
+            self.results = [app for _, app in ranked[:8]]
+        self.selected = 0
+        self.draw_results()
+
+    def draw_results(self):
+        c = self.canvas
+        c.delete("result")
+        if not self.results:
+            c.create_text(285, 250, text="ПРОГРАММЫ НЕ НАЙДЕНЫ",
+                          fill=MUTED, font=(FONT, 10, "bold"), tags="result")
+            c.create_text(285, 278, text="ПОПРОБУЙ ДРУГОЕ НАПИСАНИЕ",
+                          fill=MUTED, font=(FONT, 8), tags="result")
+            return
+        for idx, app in enumerate(self.results):
+            y = 181 + idx * 30
+            active = idx == self.selected
+            fill = PANEL_HI if active else PANEL
+            c.create_rectangle(22, y, 548, y + 26, fill=fill,
+                               outline=EDGE if active else fill, width=2, tags="result")
+            # Tiny 8-bit application tile.
+            c.create_rectangle(31, y + 6, 43, y + 18, fill=GOLD, outline=GOLD, tags="result")
+            c.create_rectangle(35, y + 10, 39, y + 14, fill=BG, outline=BG, tags="result")
+            c.create_text(54, y + 13, text=app["name"][:48], fill=TEXT,
+                          anchor="w", font=(FONT, 9, "bold"), tags="result")
+            c.create_text(536, y + 13, text="↵" if active else "",
+                          fill=GOLD, anchor="e", font=(FONT, 10, "bold"), tags="result")
+            c.tag_bind("result", "<Button-1>", self.click_result)
+
+    def click_result(self, event):
+        idx = (event.y - 181) // 30
+        if 0 <= idx < len(self.results):
+            self.selected = idx
+            self.launch_selected()
+
+    def move_selection(self, event):
+        if self.results:
+            self.selected = (self.selected + (1 if event.keysym == "Down" else -1)) % len(self.results)
+            self.draw_results()
+        return "break"
+
+    def launch_selected(self, _event=None):
+        if not self.results:
+            return "break"
+        app = self.results[self.selected]
+        try:
+            subprocess.Popen(app["command"], start_new_session=True)
+            self.root.destroy()
+        except Exception as exc:
+            self.canvas.create_text(285, 410, text=("ОШИБКА ЗАПУСКА: " + str(exc))[:70],
+                                    fill="#ff8b8b", font=(FONT, 8), tags="result")
+        return "break"
+
+    def run(self):
+        self.on_type()
+        self.root.mainloop()
+
+if __name__ == "__main__":
+    PixelSearch().run()
